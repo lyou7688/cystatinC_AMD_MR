@@ -1,0 +1,223 @@
+
+# --- Required packages for mr---
+library(data.table)
+library(TwoSampleMR)
+library(simex)
+library(ieugwasr)
+
+# =========================================================
+# 0. File locations 
+# Local location assignment
+# =========================================================
+ukb_loc        <- './ukb_data/'        # UK Biobank GWAS (exposure, GRCh37)
+finngen_loc    <- './finngen_data/'      # FinnGen R9 GWAS (outcome, GRCh38)
+clump_ref_loc  <- './clump_ref_data/'       # local PLINK LD reference
+hg19_ref_loc   <- './hg19_ref/' # hg19 → rsID reference (avsnp147)
+
+LD_ref         <- 'EUR'
+
+# =========================================================
+# 1. Input GWAS summary files
+#    - Exposure: UKB biomarkers (cystatin C, creatinine) in GRCh37
+#    - Outcome : FinnGen AMD phenotypes (R9) in GRCh38, but have rsID
+#    - We will merge by rsID (from avsnp147) to avoid liftover
+# =========================================================
+
+
+# --- Exposure GWAS summary files (GRCh37) ---
+ukb_cystatinc_gwas<-paste(ukb_loc,"biomarkers-30720-both_sexes-irnt.tsv.bgz",sep='')
+ukb_cr_gwas<-paste(ukb_loc,"biomarkers-30700-both_sexes-irnt.tsv.bgz",sep='')
+
+# --- Outcome GWAS summary files (GRCh38) ---
+finngen_amd_gwas<-paste(finngen_loc,"finngen_R9_H7_AMD.gz",sep='')
+finngen_dryamd_gwas<-paste(finngen_loc,"finngen_R9_DRY_AMD.gz",sep='')
+finngen_wetamd_gwas<-paste(finngen_loc,"finngen_R9_WET_AMD.gz",sep='')
+
+
+# NOTE:
+#   Exposure: UKB GWAS (GRCh37)
+#   Outcome : FinnGen GWAS (GRCh38)
+#   We will align them via rsID from avsnp147 (hg19), not via liftover.
+
+
+# =========================================================
+# 2. Reference for rsID (hg19 avsnp147)
+#    This is used to map chr:pos (hg19) → rsID
+# =========================================================
+snp_ref<-fread(paste(hg19_ref_loc,"hg19_avsnp147.txt.gz",sep=''), stringsAsFactors = F)
+f_snp_ref<-subset(snp_ref, V4 %in% c('G','C','T','A') & V5 %in% c('G','C','T','A'))
+f_snp_ref$snpid<-paste(f_snp_ref$V1,':',f_snp_ref$V2,sep='')
+colnames(f_snp_ref)[6]<-'SNP' # V6 → SNP (rsID)
+
+
+# =========================================================
+# 3. MR method set
+#    We use the standard trio: IVW, Weighted Median, MR-Egger
+# =========================================================
+mr_method<-mr_method_list()$obj[c(10,6,3)]
+
+# Genome-wide significance for instrument selection
+sig<-0.00000005  
+
+
+# =========================================================
+# 4. MR: cystatin C (UKB) → AMD (FinnGen)
+#    (You can copy-paste this whole block to make
+#     cystatin C → dry AMD, cystatin C → wet AMD, etc.)
+# =========================================================
+
+# 4.1 choose files
+exposure_gwas<-ukb_cystatinc_gwas
+outcome_gwas<-finngen_amd_gwas # we will start with overall AMD
+
+
+# 4.2 load exposure (UKB file is bgz-compressed)
+bgz <- gzfile(exposure_gwas,'rt')  
+exposure_temp<-read.csv(bgz,sep='\t',header=T, stringsAsFactors = F)
+
+# 4.3 select and rename required columns
+#     original cols: chr, pos, ref, alt, beta_EUR, se_EUR, neglog10_pval_EUR
+#     we also restrict to high-confidence EUR signals
+exposure<-exposure_temp[which(exposure_temp$low_confidence_EUR=='false'),c('chr','pos','ref','alt','af_EUR','beta_EUR','se_EUR','neglog10_pval_EUR')]
+colnames(exposure)[1:7]<-c('chromosome','base_pair_location','other_allele','effect_allele','effect_allele_frequency','beta','standard_error')
+# Convert -log10(p) to p
+exposure$p_value<-10^(-1*exposure$neglog10_pval_EUR)
+
+# Create "snpid" as "chr:pos" (GRCh37)
+exposure$snpid<-paste(exposure$chromosome,":",exposure$base_pair_location,sep='')
+
+# 4.4 map to rsID using avsnp147
+exposure_temp2<-merge(exposure,unique(f_snp_ref[,c('snpid','SNP')]),by='snpid',all.x=T,sort=F)
+
+# 4.5 basic QC: keep autosomes and A/C/G/T alleles only
+fexposure_temp2<-subset(exposure_temp2,chromosome %in% 1:22 & effect_allele %in% c('G','C','T','A') & other_allele %in% c('G','C','T','A') )
+
+# 4.6 remove palindromic SNPs (AT/TA, CG/GC) to avoid strand ambiguity
+fexposure_temp2$temp<-apply(fexposure_temp2[,c('effect_allele','other_allele')],1,function(x){paste(sort(x),collapse='')})
+table(fexposure_temp2$temp)
+fexposure<-fexposure_temp2[which(!fexposure_temp2$temp %in% c('GC','CG','TA','AT')),]
+
+
+# ------------------------------------------------------------------
+# 5. Load outcome (FinnGen AMD)
+# ------------------------------------------------------------------
+outcome_temp <- fread(outcome_gwas, stringsAsFactors = F)
+colnames(outcome_temp)[c(1:5,7,9,10,11)]<-c('chromosome','base_pair_location','other_allele','effect_allele','variant_id','p_value','beta','standard_error','effect_allele_frequency')
+
+# keep autosomes and A/C/G/T only
+outcome<-subset(outcome_temp,chromosome %in% 1:22 & effect_allele %in% c('G','C','T','A') & other_allele %in% c('G','C','T','A'))
+
+# make a "chr:pos" key (this is GRCh38 pos, but we will match by rsID, so it's ok)
+outcome$snpid<-paste(outcome$chromosome,":",outcome$base_pair_location,sep='')
+
+
+# remove palindromic SNPs in outcome as well
+foutcome<-outcome
+foutcome$SNP<-foutcome$variant_id
+foutcome_temp2<-foutcome
+foutcome_temp2$temp<-apply(foutcome_temp2[,c('effect_allele','other_allele')],1,function(x){paste(sort(x),collapse='')})
+table(foutcome_temp2$temp)
+foutcome<-foutcome_temp2[which(!foutcome_temp2$temp %in% c('GC','CG','TA','AT')),]
+
+# ------------------------------------------------------------------
+# 6. Inner-join exposure and outcome by rsID and allele pattern
+#    (this step ensures exposure and outcome refer to the same variant and same strand)
+# ------------------------------------------------------------------
+ffexposure_temp<-merge(fexposure[which(!is.na(fexposure$SNP) & fexposure$SNP!=''),],foutcome[which(!is.na(foutcome$SNP) & foutcome$SNP!=''),c('SNP','temp')],by='SNP',all=F,sort=F)
+# keep rows with identical allele combination
+ffexposure_temp2<-ffexposure_temp[which(ffexposure_temp$temp.x==ffexposure_temp$temp.y),]
+# drop duplicated SNPs
+ffexposure<-ffexposure_temp2[which(!ffexposure_temp2$SNP %in% ffexposure_temp2$SNP[which(duplicated(ffexposure_temp2$SNP))]),]
+
+
+# ------------------------------------------------------------------
+# 7. Format exposure for TwoSampleMR (+ LD clumping)
+# ------------------------------------------------------------------
+xres_exp_dat_temp<-format_data(ffexposure,type='exposure',snps=ffexposure$SNP[which(ffexposure$p_value<sig)],snp_col='SNP',
+                               beta_col='beta',se_col='standard_error',effect_allele_col='effect_allele',other_allele_col='other_allele',
+                               eaf_col='effect_allele_frequency',
+                               pval_col='p_value', chr_col='chromosome',pos_col='base_pair_location')
+
+# local LD clumping (EUR reference, PLINK required)
+xres_exp_dat_temp2<-ld_clump_local(dplyr::tibble(rsid=xres_exp_dat_temp$SNP,pval=xres_exp_dat_temp$pval.exposure),clump_kb = 10000, clump_r2 = 0.001,clump_p=1,
+                                   bfile=paste(clump_ref_loc,LD_ref,sep=''),plink_bin = genetics.binaRies::get_plink_binary())
+
+# keep only clumped SNPs
+xres_exp_dat<-xres_exp_dat_temp[which(xres_exp_dat_temp$SNP %in% xres_exp_dat_temp2$rsid),]
+
+
+# ------------------------------------------------------------------
+# 8. Prepare outcome for those selected SNPs
+# ------------------------------------------------------------------
+ffoutcome_temp<-merge(foutcome,fexposure[,c('SNP','temp')],by='SNP',all=F,sort=F)
+# keep rows with identical allele combination
+ffoutcome_temp2<-ffoutcome_temp[which(ffoutcome_temp$temp.x==ffoutcome_temp$temp.y),]
+# drop duplicated SNPs
+ffoutcome<-ffoutcome_temp2[which(!ffoutcome_temp2$SNP %in% ffoutcome_temp2$SNP[which(duplicated(ffoutcome_temp2$SNP))]),]
+
+
+# Format outcome using selected SNPs from exposure
+outcome_xres<-format_data(ffoutcome,type='outcome',snps=xres_exp_dat$SNP,snp_col='SNP',beta_col = 'beta', se_col = 'standard_error', 
+                          effect_allele_col='effect_allele',
+                          other_allele_col='other_allele',eaf_col='effect_allele_frequency',
+                          pval_col='p_value', chr_col='chromosome',pos_col='base_pair_location')
+
+
+# ------------------------------------------------------------------
+# 9. Harmonise and run MR
+# ------------------------------------------------------------------
+mr_dat_xres<-harmonise_data(xres_exp_dat, outcome_xres, action = 3)
+set.seed(123)
+mr_res_xres <- mr(mr_dat_xres,method_list=mr_method) #IVW/WM/Egger as specified
+mr_res_xres_egger_int<-mr_pleiotropy_test(mr_dat_xres) # Egger intercept
+mr_res_xres_het<-mr_heterogeneity(mr_dat_xres) ## Cochran's Q / Rucker's Q
+
+# MR-PRESSO global/outlier test (computationally heavier)
+set.seed(123)
+mr_res_xres_press<-run_mr_presso(mr_dat_xres, NbDistribution = 5000, SignifThreshold = 0.05)
+
+# --- Manual MR-Egger + SIMEX correction ---
+mr_data<-mr_dat_xres
+mr_data$BetaXG<-mr_data$beta.exposure
+mr_data$seBetaXG<-mr_data$se.exposure
+mr_data$BetaYG<-mr_data$beta.outcome
+mr_data$seBetaYG<-mr_data$se.outcome
+BetaXG <- mr_data$BetaXG[which(mr_data$mr_keep)]
+BetaYG <- mr_data$BetaYG[which(mr_data$mr_keep)]
+seBetaXG <- mr_data$seBetaXG[which(mr_data$mr_keep)]
+seBetaYG <- mr_data$seBetaYG[which(mr_data$mr_keep)]
+
+# Pre-processing steps to ensure all gene--exposure estimates are positive
+BYG <- BetaYG*sign(BetaXG)
+BXG <- abs(BetaXG)        
+
+# MR-Egger regression (weighted)
+Fit1 <- try(lm(BYG~BXG,x=TRUE,y=TRUE,weights=1/seBetaYG^2),silent=T)
+
+# Simulation extrapolation
+set.seed(123)
+mod.sim2 <- simex(Fit1,B=1000, measurement.error = seBetaXG, SIMEXvariable="BXG",fitting.method ="quad",asymptotic="FALSE")
+mod2<-summary(mod.sim2)
+#extract results in beta format
+beta2<-mod2$coefficients$jackknife[,1]
+se2<-mod2$coefficients$jackknife[,2]
+p2<-mod2$coefficients$jackknife[,4]
+
+results2<-cbind('MR Egger (SIMEX)',length(which(mr_dat_xres$mr_keep==TRUE)),beta2, se2, p2)
+colnames(results2) <- c('method','nsnp',"b", "se", "pval") 
+results2<-data.frame(results2,stringsAsFactors = F)
+results2$b<-as.numeric(as.character(results2$b))
+results2$se<-as.numeric(as.character(results2$se))
+results2$pval<-as.numeric(as.character(results2$pval))
+
+# Bind MR results + Egger(SIMEX) slope only (2nd row)
+f_mr_res_xres<-rbind(mr_res_xres[,c('method','nsnp','b','se','pval')],results2[2,,drop=F])
+
+ff_mr_res_xres<-rbind(f_mr_res_xres,data.frame(method='MR-PRESSO',
+                      nsnp=unique(mr_res_xres$nsnp)-length(which(is.na(as.numeric(mr_res_xres_press[[1]]$`MR-PRESSO results`$`Outlier Test`[,2])) | 
+                          as.numeric(mr_res_xres_press[[1]]$`MR-PRESSO results`$`Outlier Test`[,2])<0.05)),
+                      b=mr_res_xres_press[[1]][[1]][2,'Causal Estimate'],se=mr_res_xres_press[[1]][[1]][2,'Sd'],pval=mr_res_xres_press[[1]][[1]][2,'P-value']))
+
+# Convert to odds ratios (for binary outcomes)
+final_mr_res<-generate_odds_ratios(ff_mr_res_xres)
+
